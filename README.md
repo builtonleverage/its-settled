@@ -7,6 +7,7 @@ One Cloudflare Worker on the free tier. No ads, no accounts, no app store.
 ## What it does
 
 - **Join with an invite code.** Flatmates open your WhatsApp invite, type their name, and the admin approves them in the app or with one tap in Telegram. No passwords: each phone keeps a private login, and anyone can get a login link for another device.
+- **Trips and other groups.** Tap the group name at the top to start a trip (or another flat) or join one with a code. Each group is separate: its own people, entries and invite code, so flatmates never see your trip. Switch between groups from the same place. On a trip, add friends by name and split right away; they can join later and keep their balance, or the admin sends them a login link.
 - **Simplify payments (on by default).** If A owes B and B owes C, A pays C directly. Same totals, fewer payments. The admin can switch to direct debts at any time.
 - **Guests.** Friends staying over get a link that works instantly. They see only the entries they're part of, settle directly with whoever they shared with, and lose access on the date you pick (they can still see what's left to settle).
 - **Make it yours on your phone.** Flat → Appearance: seven colour themes or any colour you pick (kept readable automatically), plus Auto, Light or Dark.
@@ -29,7 +30,7 @@ npx wrangler d1 create its-settled     # paste the database_id it prints into wr
 npx wrangler deploy                    # prints your URL, e.g. https://its-settled.<you>.workers.dev
 ```
 
-Open the URL, choose **Start a flat**, and share the invite on WhatsApp. To bring history from Tricount: **Flat → Import CSV**.
+Open the URL, choose **Start a group**, and share the invite on WhatsApp. To bring history from Tricount: **Flat → Import CSV**.
 
 ## Make it yours
 

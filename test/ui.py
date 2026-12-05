@@ -17,7 +17,7 @@ with sync_playwright() as pw:
     br = pw.chromium.launch(executable_path='/usr/bin/google-chrome', args=['--no-sandbox'])
     ctx, p = phone(br)
     p.goto(B + '/'); p.wait_for_selector('.logo'); shot(p, '01-landing')
-    p.click('text=Start a flat'); p.fill('#n-flat', 'Flat 7B'); p.fill('#n-name', 'Asha'); p.click('text=Create flat'); p.wait_for_selector('.hero')
+    p.click('text=Start a group'); p.fill('#n-flat', 'Flat 7B'); p.fill('#n-name', 'Asha'); p.click('button:has-text("Create")'); p.wait_for_selector('.hero')
 
     # import history
     p.click('.nav >> text=Flat'); p.click('text=Import CSV'); p.set_input_files('input[type=file]', CSV)

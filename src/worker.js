@@ -70,6 +70,9 @@ const MIGRATIONS = [
     `CREATE UNIQUE INDEX IF NOT EXISTS idx_dues_month ON bill_dues(recurring_id, ym)`,
     `CREATE INDEX IF NOT EXISTS idx_dues_flat ON bill_dues(flat_id, status)`,
   ],
+  [ // v3: a group can be a flat (the default) or a trip. Each is separate: its own invite code, people and entries.
+    `ALTER TABLE flats ADD COLUMN kind TEXT NOT NULL DEFAULT 'flat'`,
+  ],
 ];
 const NUDGE_MS = 46 * 3600e3; // "every 2 days" with the daily run; a little under 48h so run-time jitter can't skip a day
 let schemaReady = false;
@@ -96,7 +99,7 @@ async function auth(req, env) {
   const t = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
   if (t.length < 20) return null;
   return env.DB.prepare(
-    `SELECT m.*, f.name AS flat_name, f.invite_code, f.last_backup, f.simplify FROM members m JOIN flats f ON f.id=m.flat_id WHERE m.token_hash=?`)
+    `SELECT m.*, f.name AS flat_name, f.kind AS flat_kind, f.invite_code, f.last_backup, f.simplify FROM members m JOIN flats f ON f.id=m.flat_id WHERE m.token_hash=?`)
     .bind(await sha(t)).first();
 }
 
@@ -171,11 +174,11 @@ async function api(req, env, ctx, url) {
   }
 
   if (p === '/api/flats' && M === 'POST') {
-    const flat = clean(body.flat, 40), name = clean(body.name, 30);
-    if (!flat || !name) return err('Enter the flat name and your name');
+    const flat = clean(body.flat, 40), name = clean(body.name, 30), kind = body.kind === 'trip' ? 'trip' : 'flat';
+    if (!flat || !name) return err(`Enter the ${kind} name and your name`);
     const fid = randHex(8), token = randHex(24);
     await db.batch([
-      db.prepare(`INSERT INTO flats (id, name, invite_code, created_at) VALUES (?,?,?,?)`).bind(fid, flat, genCode(), now()),
+      db.prepare(`INSERT INTO flats (id, name, kind, invite_code, created_at) VALUES (?,?,?,?,?)`).bind(fid, flat, kind, genCode(), now()),
       db.prepare(`INSERT INTO members (id, flat_id, name, role, status, token_hash, tg_code, created_at) VALUES (?,?,?,?,?,?,?,?)`)
         .bind(randHex(8), fid, name, 'admin', 'approved', await sha(token), genCode(10), now()),
     ]);
@@ -206,12 +209,12 @@ async function api(req, env, ctx, url) {
   if (p === '/api/me' && M === 'GET') {
     if (me.status !== 'approved') {
       const admin = await db.prepare(`SELECT name FROM members WHERE flat_id=? AND role='admin' AND status='approved' LIMIT 1`).bind(me.flat_id).first();
-      return J({ me: pub, flat: { name: me.flat_name, admin: admin?.name } });
+      return J({ me: pub, flat: { name: me.flat_name, kind: me.flat_kind, admin: admin?.name } });
     }
     const [members, expenses] = await Promise.all([flatMembers(db, me.flat_id), flatExpenses(db, me.flat_id)]);
     if (isGuest(me)) { // guests see only entries they're part of, and no other guests
       const host = members.find(m => m.id === me.host_id);
-      return J({ me: pub, flat: { name: me.flat_name, simplify: 0, host: host?.name || null },
+      return J({ me: pub, flat: { name: me.flat_name, kind: me.flat_kind, simplify: 0, host: host?.name || null },
         members: members.filter(m => m.status !== 'pending' && (!isGuest(m) || m.id === me.id)).map(({ tg, ...m }) => m),
         expenses: expenses.filter(e => involves(e, me.id)), recurring: [], bot: cfg(env).bot });
     }
@@ -219,7 +222,7 @@ async function api(req, env, ctx, url) {
       db.prepare(`SELECT * FROM recurring WHERE flat_id=? AND active=1 ORDER BY day`).bind(me.flat_id).all().then(r => r.results),
       db.prepare(`SELECT id, recurring_id, description, amount, created_at FROM bill_dues WHERE flat_id=? AND status='open' ORDER BY created_at`).bind(me.flat_id).all().then(r => r.results),
     ]);
-    return J({ me: pub, flat: { name: me.flat_name, invite_code: me.invite_code, simplify: me.simplify }, members, expenses, recurring: rec, dues,
+    return J({ me: pub, flat: { name: me.flat_name, kind: me.flat_kind, invite_code: me.invite_code, simplify: me.simplify }, members, expenses, recurring: rec, dues,
       bot: cfg(env).bot, backup: isAdmin ? { sheet: !!env.BACKUP_URL, last: me.last_backup } : null });
   }
 
@@ -334,6 +337,19 @@ async function api(req, env, ctx, url) {
     return J({ ok: true });
   }
 
+  // Add someone by name who hasn't joined yet (a friend on the trip without the app). They count in splits
+  // straight away; later they join with the code and the admin links them, or the admin sends them a login link.
+  if (p === '/api/people' && M === 'POST') {
+    const no = residentsOnly(); if (no) return no;
+    const name = clean(body.name, 30);
+    if (!name) return err('Enter their name');
+    if (members.some(x => x.name.toLowerCase() === name.toLowerCase() && !isGuest(x) && x.status !== 'pending')) return err(`${name} is already here`, 409);
+    if (counted(members).length >= 60) return err('This group is full (60 people)', 429);
+    const id = randHex(8);
+    await db.prepare(`INSERT INTO members (id, flat_id, name, role, status, created_at) VALUES (?,?,?,'member','placeholder',?)`).bind(id, me.flat_id, name, now()).run();
+    return J({ id });
+  }
+
   // Admin (and guest hosts for re-issuing a guest's link)
   if ((m = p.match(/^\/api\/members\/(\w+)\/(approve|reject|relogin)$/)) && M === 'POST') {
     const target = members.find(x => x.id === m[1]);
@@ -342,7 +358,8 @@ async function api(req, env, ctx, url) {
     if (m[2] === 'relogin') {
       if (target.status === 'pending') return err('Approve them first');
       const token = randHex(24);
-      await db.prepare(`UPDATE members SET token_hash=?, status='approved' WHERE id=?`).bind(await sha(token), target.id).run();
+      // A placeholder (added by name or imported) gets their first login here, and a Telegram code with it.
+      await db.prepare(`UPDATE members SET token_hash=?, tg_code=COALESCE(tg_code, ?), status='approved' WHERE id=?`).bind(await sha(token), genCode(10), target.id).run();
       return J({ token });
     }
     if (target.status !== 'pending') return err(`Already ${target.status}`);
@@ -354,7 +371,7 @@ async function api(req, env, ctx, url) {
   }
 
   if (p === '/api/flat' && M === 'POST') {
-    if (!isAdmin) return err('Only the admin can change flat settings', 403);
+    if (!isAdmin) return err('Only the admin can change these settings', 403);
     if (typeof body.simplify === 'boolean') await db.prepare(`UPDATE flats SET simplify=? WHERE id=?`).bind(body.simplify ? 1 : 0, me.flat_id).run();
     return J({ ok: true });
   }
@@ -461,7 +478,7 @@ async function claimDue(env, dueId, flatId, payerId, amount, byId) {
 async function snapshot(db, flatId) {
   const q = (sql, ...b) => db.prepare(sql).bind(...b).all().then(r => r.results);
   const [flat, members, expenses, recurring] = await Promise.all([
-    db.prepare(`SELECT id, name, invite_code, simplify, created_at FROM flats WHERE id=?`).bind(flatId).first(),
+    db.prepare(`SELECT id, name, kind, invite_code, simplify, created_at FROM flats WHERE id=?`).bind(flatId).first(),
     q(`SELECT id, name, role, status, host_id, expires_at, created_at FROM members WHERE flat_id=? AND status IN ('approved','placeholder')`, flatId),
     q(`SELECT id, kind, description, amount, paid_by, split, created_by, source, ext_id, created_at FROM expenses WHERE flat_id=? AND deleted=0 ORDER BY created_at`, flatId),
     q(`SELECT description, amount, paid_by, split, day, last_run, mode FROM recurring WHERE flat_id=? AND active=1`, flatId),

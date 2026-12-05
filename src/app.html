@@ -117,6 +117,8 @@ label.f{display:block;font-size:13px;font-weight:600;color:var(--muted);margin:1
 .mark.draw .s2{animation-duration:.42s;animation-delay:.48s}
 @keyframes draw{to{stroke-dashoffset:0}}
 .ttl{display:flex;align-items:center;gap:10px;min-width:0}
+button.ttl{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer;text-align:left}
+.ttl .chev{color:var(--muted);font-size:13px;flex:none;margin-left:-4px}
 .logo-row{display:flex;align-items:center;gap:14px}
 .seg{display:grid;grid-template-columns:repeat(3,1fr);background:var(--chip);border-radius:13px;padding:4px}
 .seg button{height:38px;border-radius:10px;font-weight:600;color:var(--muted);transition:background-color .18s,color .18s,box-shadow .18s}
@@ -219,8 +221,8 @@ const I = {
 };
 
 // ---------- STATE & SYNC ----------
-let D = ls.get(K.cache);   // last server snapshot (renders instantly on open)
-let Q = ls.get(K.q, []);    // offline outbox: [{type:'add', body} | {type:'del', id}]
+let D = null;              // last server snapshot of the open group (loaded from cache in boot, renders instantly)
+let Q = ls.get(K.q, []);    // offline outbox: [{type:'add', body, t} | {type:'del', id, t}], t = the group's token
 const UI = { tab: 'home', sheet: null, syncing: false, online: navigator.onLine, landTab: 'join', imp: null, enter: true, flash: null, heroV: 0 };
 // The app mark: two strokes that meet. Same drawing as icon.svg and the PNG icons.
 const mark = (px, cls = '') => `<svg class="mark ${cls}" width="${px}" height="${px}" viewBox="0 0 512 512" aria-hidden="true"><defs><linearGradient id="mg${px}" x2="0" y2="1"><stop offset="0" style="stop-color:var(--mark-a,#2e8f70)"/><stop offset="1" style="stop-color:var(--mark-b,#155241)"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#mg${px})"/><g fill="none" stroke-width="60" stroke-linecap="round"><path class="s1" pathLength="1" d="M150 266l72 72" style="stroke:var(--mark-c,#9ee2c4)"/><path class="s2" pathLength="1" d="M222 338l146-162" stroke="#fff"/></g></svg>`;
@@ -266,28 +268,55 @@ function syncTheme() {
 const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const buzz = (ms = 8) => { try { navigator.vibrate?.(ms); } catch { /* not supported */ } }; // Android only; iPhone ignores it
 const token = () => ls.get(K.token);
+// Groups on this device: the flat, a trip, anything. Each is separate on the server (its own code, people and
+// entries) with its own login token. The device keeps the list ('is_groups'), one open group (K.token), and a
+// cache per group. People in one group never see another.
+const groups = () => DEMO ? [] : ls.get('is_groups', []);
+const ck = (t = token()) => DEMO ? K.cache : K.cache + ':' + String(t || '').slice(0, 16);
+const KIND_ICON = { flat: '🏠', trip: '🧳' };
+function noteGroup(t, d) {
+  const gs = groups(), g = gs.find(x => x.t === t), info = { t, name: d?.flat?.name || g?.name || '', kind: d?.flat?.kind || g?.kind || 'flat' };
+  if (g) { if (g.name === info.name && g.kind === info.kind) return; Object.assign(g, info); } else gs.push(info);
+  ls.set('is_groups', gs);
+}
+function switchGroup(t) {
+  ls.set(K.token, t); D = ls.get(ck(t));
+  Object.assign(UI, { tab: 'home', enter: true, heroV: 0, sheet: null }); sheetHtml = ''; $layer.innerHTML = '';
+  render(); scrollTo(0, 0);
+  return refresh().then(flush);
+}
+function addGroup(t) { if (!groups().some(g => g.t === t)) noteGroup(t, null); return switchGroup(t); }
 
-async function server(method, path, body) {
+async function server(method, path, body, tok = token()) {
   if (DEMO) return demoServer(method, path, body);
   let r;
   try {
-    r = await fetch(path, { method, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + (token() || '') }, body: body ? JSON.stringify(body) : undefined });
+    r = await fetch(path, { method, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + (tok || '') }, body: body ? JSON.stringify(body) : undefined });
   } catch { const x = new Error("You're offline"); x.offline = true; throw x; }
   const d = await r.json().catch(() => ({}));
   if (!r.ok) { const x = new Error(d.error || 'Something went wrong. Try again.'); x.status = r.status; x.offline = r.status >= 500; throw x; }
   return d;
 }
-let refreshing = null;
+let refreshing = null, refreshTok = null;
 function refresh() {
-  if (!DEMO && !token()) { D = null; render(); return Promise.resolve(); }
-  return refreshing ||= (async () => {
-    try { D = await server('GET', '/api/me'); ls.set(K.cache, D); UI.online = true; }
-    catch (e) {
-      if (e.status === 401) { signOut(); toast('Signed out. Ask your admin for a new login link.'); }
+  const tok = token();
+  if (!DEMO && !tok) { D = null; render(); return Promise.resolve(); }
+  if (refreshing && refreshTok === tok) return refreshing;
+  refreshTok = tok;
+  const p = (async () => {
+    try {
+      const d = await server('GET', '/api/me', null, tok);
+      ls.set(ck(tok), d); if (!DEMO) noteGroup(tok, d);
+      if (token() === tok) D = d; // the person may have switched groups while this was loading
+      UI.online = true;
+    } catch (e) {
+      if (e.status === 401) { const name = groups().find(g => g.t === tok)?.name; signOut(tok); toast(`Signed out${name ? ' of ' + name : ''}. Ask the admin for a new login link.`); }
       else if (e.offline) UI.online = false;
     }
-    refreshing = null; render();
+    if (refreshing === p) refreshing = null;
+    render();
   })();
+  return refreshing = p;
 }
 // Online-only actions (settings, guests, admin). Everyday entries go through the outbox instead.
 async function act(method, path, body, okMsg) {
@@ -295,7 +324,7 @@ async function act(method, path, body, okMsg) {
   catch (e) { toast(e.offline ? "You're offline. Try again when you're back online." : e.message); throw e; }
 }
 // Outbox: show instantly, sync in order, retry when back online. The cid makes retries safe.
-function enqueue(op) { Q.push(op); ls.set(K.q, Q); render(); flush(); }
+function enqueue(op) { Q.push(DEMO ? op : { ...op, t: token() }); ls.set(K.q, Q); render(); flush(); }
 async function flush() {
   if (UI.syncing || !Q.length) return;
   UI.syncing = true; render();
@@ -303,8 +332,8 @@ async function flush() {
   while (Q.length) {
     const op = Q[0];
     try {
-      if (op.type === 'add') await server('POST', '/api/expenses', op.body);
-      else if (op.type === 'del') await server('DELETE', '/api/expenses/' + op.id);
+      if (op.type === 'add') await server('POST', '/api/expenses', op.body, op.t || token());
+      else if (op.type === 'del') await server('DELETE', '/api/expenses/' + op.id, null, op.t || token());
       UI.online = true;
     } catch (e) {
       if (e.offline) { UI.online = false; break; }
@@ -320,6 +349,7 @@ function view() {
   if (!D || !D.members) return D;
   const v = { ...D, expenses: [...D.expenses] };
   for (const op of Q) {
+    if (op.t && op.t !== token()) continue; // queued in another group
     if (op.type === 'add') {
       const b = op.body, amount = toPaise(b.amount);
       v.expenses.push({ id: 'tmp_' + b.cid, kind: b.kind || 'expense', description: b.description || (b.kind === 'settle' ? 'Settle up' : 'Expense'),
@@ -333,7 +363,15 @@ window.addEventListener('online', () => { UI.online = true; flush(); refresh(); 
 window.addEventListener('offline', () => { UI.online = false; render(); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { flush(); refresh(); } });
 setInterval(() => { if (document.visibilityState === 'visible') { flush(); refresh(); } }, DEMO ? 60000 : 30000);
-function signOut() { ls.set(K.token, null); ls.set(K.cache, null); ls.set(K.q, null); D = null; Q = []; UI.sheet = null; $layer.innerHTML = ''; render(); }
+// Sign out of one group on this device (the open one by default). Other groups stay; the next one opens.
+function signOut(t = token()) {
+  ls.set(ck(t), null);
+  if (!DEMO) { ls.set('is_groups', groups().filter(g => g.t !== t)); Q = Q.filter(op => op.t && op.t !== t); ls.set(K.q, Q); }
+  if (!DEMO && t !== token()) { render(); return; }
+  const next = groups()[0];
+  if (next) { switchGroup(next.t); return; }
+  ls.set(K.token, null); ls.set(K.q, null); D = null; Q = []; UI.sheet = null; $layer.innerHTML = ''; render();
+}
 
 // ---------- SELECTORS ----------
 const counted = v => v.members.filter(m => m.status === 'approved' || m.status === 'placeholder'); // everyone with a balance
@@ -341,6 +379,8 @@ const residents = v => counted(v).filter(m => m.role !== 'guest');
 const isGuest = m => m?.role === 'guest';
 const activeGuest = m => isGuest(m) && (!m.expires_at || m.expires_at > Date.now());
 const amGuest = v => isGuest(v.me);
+const isTrip = v => v?.flat?.kind === 'trip';
+const crew = v => isTrip(v) ? 'people' : 'flatmates';
 const names = v => Object.fromEntries(v.members.map(m => [m.id, m.id === v.me.id ? 'You' : m.name]));
 const nets = v => netBalances(v.expenses);
 const planOf = (v, simplify = !!v.flat.simplify) => settlePlan(counted(v), v.expenses, simplify)
@@ -371,13 +411,15 @@ function frequent(v) {
 
 // ---------- SCREENS ----------
 const $app = document.getElementById('app'), $layer = document.getElementById('layer');
+let landHtml = '';
 function render() {
   const v = view();
-  if (!DEMO && !token()) { $app.innerHTML = landing(); renderSheet(); return; }
+  if (!DEMO && !token()) { const h = landing(); if (h !== landHtml || !$app.querySelector('.land')) $app.innerHTML = landHtml = h; renderSheet(); return; } // keep typed text on background ticks
+  landHtml = '';
   if (!v) { $app.innerHTML = `<div class="wrap"><div class="empty" style="padding-top:40vh"><span class="spin" aria-label="Loading"></span></div></div>`; renderSheet(); return; }
   if (v.me.status === 'pending') { $app.innerHTML = pendingScreen(v); renderSheet(); return; }
-  if (v.me.status === 'rejected') { $app.innerHTML = `<div class="wrap land"><h1>Request declined</h1><p class="lead">The admin of ${esc(v.flat.name)} didn't approve this request.</p><button class="btn" data-a="signout">Start over</button></div>`; renderSheet(); return; }
-  if (amGuest(v) && UI.tab === 'bills') UI.tab = 'home';
+  if (v.me.status === 'rejected') { $app.innerHTML = `<div class="wrap land"><h1>Request declined</h1><p class="lead">The admin of ${esc(v.flat.name)} didn't approve this request.</p><button class="btn" data-a="signout">${groups().length > 1 ? 'Remove it' : 'Start over'}</button></div>`; renderSheet(); return; }
+  if ((amGuest(v) || isTrip(v)) && UI.tab === 'bills') UI.tab = 'home';
   const body = UI.tab === 'bills' ? billsTab(v) : UI.tab === 'flat' ? (amGuest(v) ? youTab(v) : flatTab(v)) : homeTab(v);
   // Entrance motion only on first paint and tab changes, never on the background re-render every 30s.
   const enter = UI.enter && !calm(); UI.enter = false;
@@ -391,7 +433,7 @@ function topBar(v) {
     : !UI.online ? `<span class="pill off"><i></i>Offline${n ? ` · ${n} queued` : ''}</span>`
     : n ? `<span class="pill off"><i></i>${n} to sync</span>` : `<span class="pill"><i></i>Up to date</span>`;
   const update = UI.update ? '<button class="pill" data-a="reload" style="background:var(--accent);color:var(--accent-ink)">Update ready · tap</button>' : '';
-  return `<div class="top"><div class="ttl">${mark(28)}<h1>${esc(v.flat.name)}</h1></div>${update || pill}</div>`;
+  return `<div class="top"><button class="ttl" data-a="groups" aria-label="${esc(v.flat.name)}. Switch group or start a new one">${mark(28)}<h1>${esc(v.flat.name)}</h1><span class="chev" aria-hidden="true">▼</span></button>${update || pill}</div>`;
 }
 function banners(v) {
   let h = '';
@@ -406,9 +448,9 @@ function banners(v) {
 }
 function nav(v) {
   const b = (t, label, ic) => `<button class="${UI.tab === t ? 'on' : ''}" data-a="tab" data-t="${t}">${ic}${label}</button>`;
-  return `<nav class="nav"><div class="in-nav">${b('home', 'Home', I.home)}${amGuest(v) ? '<span></span>' : b('bills', 'Monthly', I.bills)}
+  return `<nav class="nav"><div class="in-nav">${b('home', 'Home', I.home)}${amGuest(v) || isTrip(v) ? '<span></span>' : b('bills', 'Monthly', I.bills)}
     <button class="fab" data-a="add" aria-label="Add expense">${I.plus}</button>
-    <button data-a="settle-any">${I.settle}Settle</button>${b('flat', amGuest(v) ? 'You' : 'Flat', I.flat)}</div></nav>`;
+    <button data-a="settle-any">${I.settle}Settle</button>${b('flat', amGuest(v) ? 'You' : isTrip(v) ? 'Trip' : 'Flat', I.flat)}</div></nav>`;
 }
 
 function homeTab(v) {
@@ -422,7 +464,7 @@ function homeTab(v) {
     <div class="btns" style="margin-top:12px"><button class="btn sm" data-a="due-pay" data-id="${d.id}">I paid</button><button class="btn sm ghost" data-a="due-skip" data-id="${d.id}">Skip this month</button></div></div>`).join('');
   h += `<div class="card hero"><div class="lbl">${mine >= 100 ? 'Overall, you get back' : mine <= -100 ? 'Overall, you owe' : 'Your balance'}</div>
     <div class="big ${mine >= 100 ? 'pos' : mine <= -100 ? 'neg' : ''}" data-v="${Math.abs(mine) < 100 ? '' : mine}">${Math.abs(mine) < 100 ? 'All settled' : fmt(mine)}</div>
-    <div class="t2">${amGuest(v) ? `${v.expenses.length} shared ${v.expenses.length === 1 ? 'entry' : 'entries'}` : `${residents(v).length} flatmates · ${v.expenses.length} entries`}</div></div>`;
+    <div class="t2">${amGuest(v) ? `${v.expenses.length} shared ${v.expenses.length === 1 ? 'entry' : 'entries'}` : `${residents(v).length} ${crew(v)} · ${v.expenses.length} ${v.expenses.length === 1 ? 'entry' : 'entries'}`}</div></div>`;
   if (plan.length) {
     const guestIds = new Set(counted(v).filter(isGuest).map(m => m.id));
     h += `<div class="sec"><h2>Settle up</h2><span class="t2">${amGuest(v) ? 'directly' : v.flat.simplify ? 'simplified' : 'direct debts'}</span></div><div class="card">` + plan.map(s => {
@@ -476,19 +518,21 @@ function flatTab(v) {
   const admin = v.me.role === 'admin', nm = names(v), net = nets(v);
   const invite = location.origin + (DEMO ? '/demo' : '/') + '?code=' + v.flat.invite_code;
   let h = `<div class="card"><div class="t2">Invite code</div><div class="code">${esc(v.flat.invite_code)}</div>
-    <div class="t2 wrapt" style="margin:4px 0 12px">Flatmates join with this code${admin ? ' and you approve them' : '. The admin approves them'}.</div>
-    <div class="btns"><a class="btn sm" href="${esc(waHref(`Join our flat on ${C.name} to split rent and bills: ${invite} (code ${v.flat.invite_code})`))}" target="_blank" rel="noopener">Share on WhatsApp</a>
+    <div class="t2 wrapt" style="margin:4px 0 12px">${isTrip(v) ? 'Friends' : 'Flatmates'} join with this code${admin ? ' and you approve them' : '. The admin approves them'}.</div>
+    <div class="btns"><a class="btn sm" href="${esc(waHref(isTrip(v) ? `Join "${v.flat.name}" on ${C.name} so we can split the trip: ${invite} (code ${v.flat.invite_code})` : `Join our flat on ${C.name} to split rent and bills: ${invite} (code ${v.flat.invite_code})`))}" target="_blank" rel="noopener">Share on WhatsApp</a>
     <button class="btn sm ghost" data-a="copy" data-text="${esc(invite)}">Copy link</button></div></div>`;
 
   const reqs = v.members.filter(m => m.status === 'pending');
   if (reqs.length) h += `<div class="sec"><h2>Join requests</h2></div><div class="card">` + reqs.map(m => `<div class="row"><div class="ico">🙋</div><div class="grow"><div class="t1">${esc(m.name)}</div><div class="t2">${day(m.created_at)}</div></div>
     ${admin ? `<button class="btn sm ghost" data-a="reject" data-id="${m.id}">Reject</button><button class="btn sm" data-a="approve" data-id="${m.id}">Approve</button>` : '<span class="t2">Waiting</span>'}</div>`).join('') + `</div>`;
 
-  h += `<div class="sec"><h2>Flatmates</h2></div><div class="card">` + residents(v).map(m => `<div class="row"><div class="ico">${esc(m.name[0]?.toUpperCase() || '?')}</div>
+  h += `<div class="sec"><h2>${isTrip(v) ? 'People' : 'Flatmates'}</h2><button class="btn sm" data-a="person-new">Add by name</button></div><div class="card">` + residents(v).map(m => `<div class="row"><div class="ico">${esc(m.name[0]?.toUpperCase() || '?')}</div>
     <div class="grow"><div class="t1">${esc(m.name)}${m.id === v.me.id ? ' (you)' : ''}${m.role === 'admin' ? '<span class="badge acc">admin</span>' : ''}${m.status === 'placeholder' ? '<span class="badge">not joined yet</span>' : ''}${m.tg ? '<span class="badge">Telegram</span>' : ''}</div></div>
-    ${admin && m.id !== v.me.id && m.status === 'approved' ? `<button class="btn sm ghost" data-a="relogin" data-id="${m.id}" data-name="${esc(m.name)}">Login link</button>` : ''}</div>`).join('') + `</div>`;
+    ${admin && m.id !== v.me.id && m.status !== 'pending' ? `<button class="btn sm ghost" data-a="relogin" data-id="${m.id}" data-name="${esc(m.name)}" data-ph="${m.status === 'placeholder' ? 1 : ''}">Login link</button>` : ''}</div>`).join('')
+    + (residents(v).length < 2 ? `<div class="t2 wrapt" style="padding-top:10px">${isTrip(v) ? 'Add friends by name and start splitting now. They can join later with the code and keep their balance.' : 'Share the code above, or add flatmates by name and they join later.'}</div>` : '') + `</div>`;
 
-  // Guests: active ones, plus ended ones that still owe or are owed.
+  // Guests (flats only): active ones, plus ended ones that still owe or are owed.
+  if (!isTrip(v)) {
   const guests = counted(v).filter(isGuest), shown = guests.filter(g => activeGuest(g) || Math.abs(net[g.id] || 0) >= 100), hidden = guests.length - shown.length;
   h += `<div class="sec"><h2>Guests</h2><button class="btn sm" data-a="guest-new">Add guest</button></div><div class="card">`;
   h += shown.length ? shown.map(g => {
@@ -499,6 +543,7 @@ function flatTab(v) {
   }).join('') : `<div class="t2 wrapt">Friends staying over? Add them for a few days. They see only entries they're part of and settle directly with whoever they shared with.</div>`;
   if (hidden) h += `<div class="t2" style="padding-top:10px">${hidden} past ${hidden === 1 ? 'guest' : 'guests'}, all settled</div>`;
   h += `</div>`;
+  }
 
   // Simplify payments
   const c = counted(v), on = !!v.flat.simplify, nOn = settlePlan(c, v.expenses, true).length, nOff = settlePlan(c, v.expenses, false).length;
@@ -527,7 +572,7 @@ function telegramCard(v, extra) {
   const btn = C.bot && !DEMO
     ? `<a class="btn sm${v.me.tg ? ' ghost' : ''}" href="https://t.me/${esc(C.bot)}?start=${esc(v.me.tg_code)}" target="_blank" rel="noopener">${v.me.tg ? 'Open bot' : 'Connect Telegram'}</a>`
     : `<button class="btn sm${v.me.tg ? ' ghost' : ''}" data-a="tg">${v.me.tg ? 'Open bot' : 'Connect Telegram'}</button>`;
-  return `<div class="sec"><h2>Telegram</h2></div><div class="card"><div class="t2 wrapt" style="margin-bottom:12px">${v.me.tg ? '✅ Connected.' : 'Connect once.'} Type <b>450 milk</b> to the bot to add an expense, <b>/bal</b> for balances.${extra}</div>${btn}</div>`;
+  return `<div class="sec"><h2>Telegram</h2></div><div class="card"><div class="t2 wrapt" style="margin-bottom:12px">${v.me.tg ? '✅ Connected.' : 'Connect once.'} Type <b>450 milk</b> to the bot to add an expense, <b>/bal</b> for balances.${extra}${groups().length > 1 ? ' The bot works with one group at a time: connecting here moves it to this one.' : ''}</div>${btn}</div>`;
 }
 function deviceCard(v) {
   return `<div class="sec"><h2>This device</h2></div><div class="card"><div class="btns">
@@ -535,34 +580,36 @@ function deviceCard(v) {
     ${DEMO ? '' : '<button class="btn sm ghost" data-a="device-link">Use on another device</button>'}
     ${DEMO && !amGuest(v) ? '<button class="btn sm ghost" data-a="demo-view" data-id="g1">See what a guest sees</button>' : ''}
     <button class="btn sm ghost" data-a="appearance">Appearance</button>
-    ${DEMO ? '<button class="btn sm ghost" data-a="demo-reset">Reset demo</button>' : '<button class="btn sm danger" data-a="signout-ask">Sign out</button>'}</div></div>`;
+    ${DEMO ? '<button class="btn sm ghost" data-a="demo-reset">Reset demo</button>' : `<button class="btn sm danger" data-a="signout-ask">${groups().length > 1 ? 'Remove from this device' : 'Sign out'}</button>`}</div></div>`;
 }
 function landing() {
   const code = new URLSearchParams(location.search).get('code') || '';
   if (code) UI.landTab = 'join';
   const join = UI.landTab === 'join';
-  const linkCard = `<div class="card"><div class="t1">${standalone() ? 'Welcome back' : 'Already in a flat?'}</div>
+  const linkCard = `<div class="card"><div class="t1">${standalone() ? 'Welcome back' : 'Already in a group?'}</div>
     <div class="t2 wrapt">${standalone() && isIOS ? 'If you copied your login link before installing, tap Paste. ' : ''}Sign in with your login link (Flat → Use on another device).</div>
     <form data-f="link" style="margin-top:10px"><input class="in" id="l-link" name="link" placeholder="Paste your login link" autocomplete="off" autocapitalize="off" spellcheck="false">
     <div class="btns" style="margin-top:10px"><button type="button" class="btn sm" data-a="paste-link">Paste</button><button class="btn sm ghost">Sign in</button></div></form></div>`;
   const tip = canInstall() ? `<button class="btn ghost block" style="margin-top:8px" data-a="install">${isIOS ? 'Add to home screen' : 'Install app'}</button>` : '';
   return `<div class="wrap land"><div class="logo-row">${mark(56, 'draw')}<div class="logo">${esc(C.name)}<span>.</span></div></div>
-    <p class="lead">Split rent, maid, cook and every bill with your flatmates. No ads, no sign-up.</p>
+    <p class="lead">Split rent and bills with your flatmates, or a trip with friends. No ads, no sign-up.</p>
     ${standalone() ? linkCard : ''}
-    <div class="card"><div class="tabs" role="tablist"><button class="${join ? 'on' : ''}" data-a="land" data-t="join">Join a flat</button><button class="${join ? '' : 'on'}" data-a="land" data-t="new">Start a flat</button></div>
+    <div class="card"><div class="tabs" role="tablist"><button class="${join ? 'on' : ''}" data-a="land" data-t="join">Join with a code</button><button class="${join ? '' : 'on'}" data-a="land" data-t="new">Start a group</button></div>
     ${join ? `<form data-f="join"><label class="f" for="j-code">Invite code</label><input class="in" id="j-code" name="code" value="${esc(code)}" autocapitalize="characters" autocomplete="off" placeholder="e.g. K7M2QX" required>
-      <label class="f" for="j-name">Your name</label><input class="in" id="j-name" name="name" autocomplete="given-name" placeholder="What flatmates call you" required>
+      <label class="f" for="j-name">Your name</label><input class="in" id="j-name" name="name" autocomplete="given-name" placeholder="What friends call you" required>
       <button class="btn block" style="margin-top:18px">Request to join</button></form>`
-    : `<form data-f="new"><label class="f" for="n-flat">Flat name</label><input class="in" id="n-flat" name="flat" placeholder="e.g. Flat 402" required>
-      <label class="f" for="n-name">Your name</label><input class="in" id="n-name" name="name" autocomplete="given-name" required>
-      <button class="btn block" style="margin-top:18px">Create flat</button><div class="t2 wrapt" style="margin-top:10px">You'll be the admin and approve who joins.</div></form>`}
+    : `<form data-f="new"><label class="f">What is it for?</label>${kindChips('flat')}<label class="f" for="n-flat">Name</label><input class="in" id="n-flat" name="flat" placeholder="e.g. Flat 402 or Goa trip" maxlength="40" required>
+      <label class="f" for="n-name">Your name</label><input class="in" id="n-name" name="name" autocomplete="given-name" maxlength="30" required>
+      <button class="btn block" style="margin-top:18px">Create</button><div class="t2 wrapt" style="margin-top:10px">You'll be the admin and approve who joins.</div></form>`}
     </div>${standalone() ? '' : linkCard}<a href="/demo" class="btn ghost block">Try the demo, no invite needed</a>${tip}</div>`;
 }
+const kindChips = sel => `<div class="chips" data-group="kind">${[['flat', 'Flat'], ['trip', 'Trip']].map(([k, l]) =>
+  `<button type="button" class="chip${k === sel ? ' on' : ''}" data-a="chip" data-id="${k}" aria-pressed="${k === sel}">${KIND_ICON[k]} ${l}</button>`).join('')}</div>`;
 function pendingScreen(v) {
   return `<div class="wrap land"><div class="logo" style="font-size:34px">Almost in<span>.</span></div>
     <p class="lead">Waiting for ${esc(v.flat.admin || 'the admin')} to approve you into <b>${esc(v.flat.name)}</b>. This page updates by itself.</p>
     <div class="card" style="display:flex;gap:12px;align-items:center"><span class="spin" style="color:var(--accent)"></span><span class="muted">Checking every few seconds…</span></div>
-    <button class="btn ghost" data-a="leave">Cancel request</button></div>`;
+    <div class="btns"><button class="btn ghost" data-a="leave">Cancel request</button>${groups().length > 1 ? '<button class="btn ghost" data-a="groups">Your other groups</button>' : ''}</div></div>`;
 }
 
 // The balance rolls from its last value to the new one when it changes (first open: from zero).
@@ -711,12 +758,44 @@ const SHEETS = {
       <label class="toggle"><input type="checkbox" name="addNow"> Also add it for this month now</label>
       <button class="btn block" style="margin-top:20px">Save bill</button></form>`;
   },
+  groups(v) {
+    const cur = token();
+    const rows = groups().map((g, i) => {
+      const c = ls.get(ck(g.t)), st = c?.me?.status, bal = st === 'approved' && c.expenses ? netBalances(c.expenses)[c.me.id] || 0 : 0;
+      const sub = st === 'pending' ? 'waiting for approval' : st === 'rejected' ? 'request declined' : !c ? 'not opened yet'
+        : Math.abs(bal) < 100 ? 'all settled' : bal > 0 ? `<span class="pos">you get back ${fmt(bal)}</span>` : `<span class="neg">you owe ${fmt(bal)}</span>`;
+      return `<button class="row tap" data-a="group-go" data-i="${i}"><div class="ico">${KIND_ICON[g.kind] || '👥'}</div><div class="grow"><div class="t1">${esc(g.name || 'Group')}</div>
+        <div class="t2">${sub}</div></div>${g.t === cur ? '<span class="badge acc">open</span>' : ''}</button>`;
+    }).join('');
+    return `<h3>Your groups</h3><div class="t2 wrapt">Each group is separate. People in one never see another, so your flatmates won't see a trip you start.</div>
+      <div class="card" style="margin-top:14px">${rows}</div>
+      <button class="btn block" data-a="group-new">Start a trip or group</button><button class="btn ghost block" style="margin-top:8px" data-a="group-join">Join with a code</button>`;
+  },
+  groupNew(v) {
+    return `<form data-f="new"><h3>New group</h3><div class="t2 wrapt">Only people you invite or add can see it.</div>
+      <label class="f">What is it for?</label>${kindChips('trip')}
+      <label class="f" for="n-flat">Name</label><input class="in" id="n-flat" name="flat" placeholder="e.g. Goa trip" maxlength="40" required autofocus>
+      <label class="f" for="n-name">Your name</label><input class="in" id="n-name" name="name" value="${esc(v?.me?.name || '')}" maxlength="30" required>
+      <button class="btn block" style="margin-top:18px">Create</button></form>`;
+  },
+  groupJoin(v, s) {
+    return `<form data-f="join"><h3>Join a group</h3><div class="t2 wrapt">Got an invite code from a friend? The group's admin approves you.</div>
+      <label class="f" for="j-code">Invite code</label><input class="in" id="j-code" name="code" value="${esc(s.code || '')}" autocapitalize="characters" autocomplete="off" placeholder="e.g. K7M2QX" required ${s.code ? '' : 'autofocus'}>
+      <label class="f" for="j-name">Your name</label><input class="in" id="j-name" name="name" value="${esc(v?.me?.name || '')}" maxlength="30" required>
+      <button class="btn block" style="margin-top:18px">Request to join</button></form>`;
+  },
+  person(v) {
+    return `<form data-f="person"><h3>Add by name</h3><div class="t2 wrapt">For someone who isn't on the app yet. You can split with them right away.
+      If they join later with the code, the admin links them and they keep their balance. The admin can also send them a login link.</div>
+      <label class="f" for="p-name">Name</label><input class="in" id="p-name" name="name" autocomplete="off" placeholder="e.g. Kabir" maxlength="30" required autofocus>
+      <button class="btn block" style="margin-top:20px">Add</button></form>`;
+  },
   approve(v, s) {
     const m = v.members.find(x => x.id === s.id), ph = v.members.filter(x => x.status === 'placeholder' && !isGuest(x));
     const guess = ph.find(p => p.name.toLowerCase() === m?.name.toLowerCase());
     const radio = (val, label, on) => `<label class="row" style="cursor:pointer"><input type="radio" name="as" value="${val}" ${on ? 'checked' : ''} style="accent-color:var(--accent);width:20px;height:20px"><div class="grow t1">${label}</div></label>`;
-    return `<h3>Approve ${esc(m?.name)}</h3><div class="t2 wrapt">Are they someone from your imported history? Linking keeps their old balance.</div>
-      <div class="card" style="margin-top:14px">${ph.map(p => radio(p.id, `${esc(p.name)} <span class="badge">imported</span>`, guess?.id === p.id)).join('')}${radio('', 'New flatmate', !guess)}</div>
+    return `<h3>Approve ${esc(m?.name)}</h3><div class="t2 wrapt">Are they someone already listed who hasn't joined yet? Linking keeps their balance.</div>
+      <div class="card" style="margin-top:14px">${ph.map(p => radio(p.id, `${esc(p.name)} <span class="badge">not joined yet</span>`, guess?.id === p.id)).join('')}${radio('', isTrip(v) ? 'Someone new' : 'New flatmate', !guess)}</div>
       <button class="btn block" data-a="approve-go" data-id="${s.id}">Approve</button>`;
   },
   guestNew() {
@@ -876,6 +955,11 @@ document.addEventListener('click', async e => {
     case 'due-pay': open({ type: 'due', id: el.dataset.id }); break;
     case 'due-skip': if (await ask('Skip this bill for this month?', 'Skip')) act('POST', `/api/dues/${el.dataset.id}/skip`, {}, 'Skipped for this month').catch(() => {}); break;
     case 'guest-new': open({ type: 'guestNew' }); break;
+    case 'groups': if (DEMO) toast('In the real app, tap here to switch between your flat and trips, or start a new group'); else open({ type: 'groups' }); break;
+    case 'group-go': { const g = groups()[+el.dataset.i]; if (g && g.t !== token()) switchGroup(g.t); else close(); break; }
+    case 'group-new': open({ type: 'groupNew' }); break;
+    case 'group-join': open({ type: 'groupJoin' }); break;
+    case 'person-new': open({ type: 'person' }); break;
     case 'guest': open({ type: 'guest', id: el.dataset.id }); break;
     case 'close': close(); break;
     case 'chip': {
@@ -904,7 +988,7 @@ document.addEventListener('click', async e => {
     }
     case 'reject': if (await ask('Reject this join request?', 'Reject', true)) act('POST', `/api/members/${el.dataset.id}/reject`, {}, 'Rejected'); break;
     case 'relogin': {
-      if (!await ask(`Make a new login link for ${el.dataset.name}? Their current login stops working.`, 'Make link')) break;
+      if (!await ask(el.dataset.ph ? `Make a login link for ${el.dataset.name}? They open it and they're in.` : `Make a new login link for ${el.dataset.name}? Their current login stops working.`, 'Make link')) break;
       const r = await act('POST', `/api/members/${el.dataset.id}/relogin`).catch(() => null);
       if (r) linkSheet(`Login link for ${el.dataset.name}`, 'Send it privately. Anyone with this link can sign in as them.', loginLink(r.token), `Your ${C.name} login: ${loginLink(r.token)}`);
       break;
@@ -925,7 +1009,8 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'device-link':
-      linkSheet('Use on another device', 'Open this link on your other phone or laptop. Keep it private, since it signs in as you. Save it somewhere safe; it is your way back in if this browser is cleared.',
+      linkSheet('Use on another device', 'Open this link on your other phone or laptop. Keep it private, since it signs in as you. Save it somewhere safe; it is your way back in if this browser is cleared.'
+        + (groups().length > 1 ? ` This link is for <b>${esc(v.flat.name)}</b> only; each group has its own.` : ''),
         loginLink(token()), `My ${C.name} login: ${loginLink(token())}`);
       break;
     case 'copy': copy(el.dataset.text); break;
@@ -960,7 +1045,10 @@ document.addEventListener('click', async e => {
     case 'appearance': open({ type: 'theme' }); break;
     case 'mode': ls.set('is_theme', el.dataset.m === 'auto' ? null : el.dataset.m); applyTheme(); buzz(); syncTheme(); break;
     case 'accent': ls.set('is_accent', el.dataset.k === 'forest' ? null : el.dataset.k); applyTheme(); buzz(); syncTheme(); break;
-    case 'signout-ask': if (await ask('Sign out on this device? You need your login link (Flat → Use on another device) to get back in.', 'Sign out', true)) signOut(); break;
+    case 'signout-ask':
+      if (groups().length > 1 ? await ask(`Remove ${v.flat.name} from this device? Your other groups stay. You need its login link to get it back.`, 'Remove', true)
+        : await ask('Sign out on this device? You need your login link (Flat → Use on another device) to get back in.', 'Sign out', true)) signOut();
+      break;
     case 'signout': signOut(); break;
     case 'leave': if (await ask('Cancel your join request?', 'Cancel request', true)) { await server('POST', '/api/leave').catch(() => {}); signOut(); } break;
     case 'demo-reset': if (await ask('Reset the demo flat?', 'Reset')) { ls.set(K.state, null); ls.set(K.q, null); Q = []; UI.tab = 'home'; await refresh(); toast('Demo reset'); } break;
@@ -1035,15 +1123,24 @@ document.addEventListener('submit', async e => {
   if (type === 'link') {
     const v2 = f.link.value.trim(), m2 = v2.match(/#login=(\w{20,})/) || v2.match(/^(\w{20,})$/);
     if (!m2) return toast("That isn't a login link. Copy it from Flat → Use on another device.");
-    ls.set(K.token, m2[1]); ls.set(K.cache, null); D = null; render(); await refresh();
-    if (token()) toast('Signed in');
+    await addGroup(m2[1]);
+    if (token() === m2[1]) toast('Signed in');
   }
   if (type === 'join' || type === 'new') {
     btn.disabled = true;
     try {
-      const r = await server('POST', type === 'join' ? '/api/join' : '/api/flats', type === 'join' ? { code: f.code.value, name: f.name.value } : { flat: f.flat.value, name: f.name.value });
-      ls.set(K.token, r.token); history.replaceState(null, '', '/'); await refresh();
+      const kind = picked(f, 'kind')[0] || 'flat';
+      const r = await server('POST', type === 'join' ? '/api/join' : '/api/flats', type === 'join' ? { code: f.code.value, name: f.name.value } : { flat: f.flat.value, name: f.name.value, kind });
+      history.replaceState(null, '', '/'); await addGroup(r.token);
+      if (type === 'new' && kind === 'trip') { UI.tab = 'flat'; UI.enter = true; render(); toast('Trip started. Add friends by name or share the code.'); }
     } catch (err) { toast(err.offline ? "You're offline" : err.message); btn.disabled = false; }
+  }
+  if (type === 'person') {
+    const name = f.name.value.trim();
+    if (!name) return toast('Enter their name');
+    btn.disabled = true;
+    const r = await act('POST', '/api/people', { name }, `${name} added`).catch(() => null);
+    if (r) close(); else btn.disabled = false;
   }
 });
 
@@ -1080,9 +1177,9 @@ async function demoServer(method, path, body = {}) {
   let m;
   if (method === 'GET' && path === '/api/me') {
     save();
-    if (guest) return JSON.parse(JSON.stringify({ me: meOut, flat: { name: S.flat.name, simplify: 0, host: S.members.find(x => x.id === me.host_id)?.name },
+    if (guest) return JSON.parse(JSON.stringify({ me: meOut, flat: { name: S.flat.name, kind: 'flat', simplify: 0, host: S.members.find(x => x.id === me.host_id)?.name },
       members: S.members.filter(x => x.status !== 'pending' && (!isGuest(x) || x.id === me.id)), expenses: S.expenses.filter(e => involves(e, me.id)), recurring: [], bot: null }));
-    return JSON.parse(JSON.stringify({ me: meOut, flat: S.flat, members: S.members, expenses: S.expenses, recurring: S.recurring,
+    return JSON.parse(JSON.stringify({ me: meOut, flat: { kind: 'flat', ...S.flat }, members: S.members, expenses: S.expenses, recurring: S.recurring,
       dues: S.dues.filter(x => x.status === 'open'), bot: null, backup: admin ? { sheet: false, last: null } : null }));
   }
   if (method === 'POST' && path === '/api/demo/view') { S.viewAs = body.id || 'm1'; save(); return { ok: true }; }
@@ -1136,7 +1233,12 @@ async function demoServer(method, path, body = {}) {
     const g = S.members.find(x => x.id === m[1]); if (!g) fail('Guest not found');
     g.expires_at = body.until === 'now' ? Date.now() : body.until; save(); return { ok: true };
   }
-  if (method === 'POST' && path === '/api/flat') { if (!admin) fail('Only the admin can change flat settings'); S.flat.simplify = body.simplify ? 1 : 0; save(); return { ok: true }; }
+  if (method === 'POST' && path === '/api/people') {
+    const name = String(body.name || '').trim().replace(/\s+/g, ' ').slice(0, 30); if (!name) fail('Enter their name');
+    if (S.members.some(x => x.name.toLowerCase() === name.toLowerCase() && !isGuest(x) && x.status !== 'pending')) fail(`${name} is already here`);
+    const id = 'p' + uid().slice(0, 8); S.members.push({ id, name, role: 'member', status: 'placeholder', tg: 0, created_at: Date.now() }); save(); return { id };
+  }
+  if (method === 'POST' && path === '/api/flat') { if (!admin) fail('Only the admin can change these settings'); S.flat.simplify = body.simplify ? 1 : 0; save(); return { ok: true }; }
   if (method === 'POST' && (m = path.match(/^\/api\/members\/(\w+)\/(approve|reject|relogin)$/))) {
     const t = S.members.find(x => x.id === m[1]); if (!t) fail('Member not found');
     if (m[2] === 'relogin') return { token: 'demo-login-' + t.id };
@@ -1180,8 +1282,17 @@ async function demoServer(method, path, body = {}) {
 // ---------- BOOT ----------
 (function boot() {
   applyTheme();
+  if (!DEMO) { // upgrade from a single sign-in (is_token + is_cache) to a list of groups
+    const t = token(), old = ls.get(K.cache);
+    if (t && !groups().some(g => g.t === t)) { noteGroup(t, old); if (old && !ls.get(ck(t))) ls.set(ck(t), old); }
+    if (old) ls.set(K.cache, null);
+  }
+  if (!DEMO && Q.some(op => !op.t)) { Q = Q.map(op => op.t ? op : { ...op, t: token() }); ls.set(K.q, Q); }
   const h = location.hash.match(/^#login=(\w{20,})/);
-  if (h && !DEMO) { ls.set(K.token, h[1]); ls.set(K.cache, null); D = null; history.replaceState(null, '', '/'); }
+  if (h && !DEMO) { if (!groups().some(g => g.t === h[1])) noteGroup(h[1], null); ls.set(K.token, h[1]); history.replaceState(null, '', '/'); }
+  D = ls.get(ck());
+  const code = new URLSearchParams(location.search).get('code'); // an invite link opened while already in a group
+  if (code && token() && !DEMO) { history.replaceState(null, '', '/'); UI.sheet = { type: 'groupJoin', code }; }
   const action = new URLSearchParams(location.search).get('action'); // home-screen shortcuts
   if (action) history.replaceState(null, '', '/');
   const runAction = () => { const v = view(); if (action && v?.me?.status === 'approved' && !UI.sheet && !(amGuest(v) && v.me.expired)) open({ type: action === 'settle' ? 'settle' : 'add' }); };
